@@ -20,7 +20,6 @@ import java.io.OutputStream;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
-import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.paho.client.mqttv3.MqttException;
 import org.eclipse.paho.client.mqttv3.MqttToken;
@@ -36,8 +35,6 @@ public class CommsSender implements Runnable {
 	private static final String CLASS_NAME = CommsSender.class.getName();
 	private Logger log = LoggerFactory.getLogger(LoggerFactory.MQTT_CLIENT_MSG_CAT, CLASS_NAME);
 
-	public static final int MAX_STOPPED_STATE_TO_STOP_THREAD = 300;	// 30 seconds
-
 	//Sends MQTT packets to the server on its own thread
 	private enum State {STOPPED, RUNNING, STARTING}
 
@@ -45,6 +42,8 @@ public class CommsSender implements Runnable {
 	private State target_state = State.STOPPED;
 	private final Object lifecycle = new Object();
 	private Thread 	sendThread		= null;
+	/** Whether the thread has entered run(); a task of an executor may wait in its queue before. */
+	private boolean started = false;
 	private String threadName;
 	private Future<?> senderFuture;
 
@@ -71,8 +70,6 @@ public class CommsSender implements Runnable {
 		this.threadName = threadName;
 		synchronized (lifecycle) {
 			if (current_state == State.STOPPED && target_state == State.STOPPED) {
-				target_state = State.RUNNING;
-				current_state = State.RUNNING;
 				if (executorService == null) {
 					senderFuture = null;
 					sendThread = new Thread(this);
@@ -81,18 +78,9 @@ public class CommsSender implements Runnable {
 					sendThread = null;
 					senderFuture = executorService.submit(this);
 				}
-			}
-		}
-    
-		AtomicInteger stoppedStateCounter = new AtomicInteger(0);
-		while (!isRunning()) {
-			try { Thread.sleep(100); } catch (Exception e) { }
-			if (current_state == State.STOPPED) {
-				if (stoppedStateCounter.incrementAndGet() > MAX_STOPPED_STATE_TO_STOP_THREAD) {
-					break;
-				}
-			} else {
-				stoppedStateCounter.set(0);
+				// After the submit, which may be rejected
+				current_state = State.RUNNING;
+				target_state = State.RUNNING;
 			}
 		}
 	}
@@ -103,6 +91,7 @@ public class CommsSender implements Runnable {
 	public void stop() {
 		final String methodName = "stop";
 		boolean isRunning;
+		boolean hasStarted;
 
 		if (!isRunning()) {
 			return;
@@ -112,13 +101,16 @@ public class CommsSender implements Runnable {
 			//@TRACE 800=stopping sender
 			log.fine(CLASS_NAME,methodName,"800");
 			isRunning = isRunning();
+			hasStarted = started;
 			if (isRunning) {
 				target_state = State.STOPPED;
-				clientState.notifyQueueLock();
 			}
 		}
-		// This and the clause above will prevent a thread from waiting for itself.
-		if (isRunning) {
+		// Not under lifecycle, which get() takes while it holds the queue lock
+		clientState.notifyQueueLock();
+		// This and the clause above will prevent a thread from waiting for itself. A thread that has not
+		// started ends as soon as it does; an executor may have no thread for it until the caller is done.
+		if (isRunning && hasStarted) {
 			if (senderFuture != null) {
 				try {
 					senderFuture.get();
@@ -138,6 +130,9 @@ public class CommsSender implements Runnable {
 
 	public void run() {
 		Thread.currentThread().setName(threadName);
+		synchronized (lifecycle) {
+			started = true;
+		}
 		final String methodName = "run";
 		MqttWireMessage message = null;
 
@@ -148,7 +143,7 @@ public class CommsSender implements Runnable {
 			}
 			while (my_target == State.RUNNING && (out != null)) {
 				try {
-					message = clientState.get();
+					message = clientState.get(this);
 					if (message != null) {
 						//@TRACE 802=network send key={0} msg={1}
 						log.fine(CLASS_NAME,methodName,"802", new Object[] {message.getKey(),message});
