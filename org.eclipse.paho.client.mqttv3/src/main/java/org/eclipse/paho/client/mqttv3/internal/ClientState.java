@@ -882,10 +882,11 @@ public class ClientState {
 	 *  - the keepAlive interval is exceeded, which triggers a ping message
 	 *    to be returned
 	 *  - {@link ClientState#disconnected(MqttException)} is called
-	 * @return the next message to send, or null if the client is disconnected
+	 * @param sender the sender that asks; once it is stopped, this method no longer waits
+	 * @return the next message to send, or null if the client is disconnected or the sender stopped
 	 * @throws MqttException if an exception occurs whilst returning the next piece of work
 	 */
-	protected MqttWireMessage get() throws MqttException {
+	protected MqttWireMessage get(CommsSender sender) throws MqttException {
 		final String methodName = "get";
 		MqttWireMessage result = null;
 
@@ -897,6 +898,10 @@ public class ClientState {
 				// In both cases queueLock will be notified.
 				if ((pendingMessages.isEmpty() && pendingFlows.isEmpty()) || 
 					(pendingFlows.isEmpty() && actualInFlight >= this.maxInflight)) {
+					// Checked under queueLock: a stop from here on notifies it after the wait has begun
+					if (!sender.isRunning()) {
+						return null;
+					}
 					try {
 						//@TRACE 644=wait for new work or for space in the inflight window 
 						log.fine(CLASS_NAME,methodName, "644");						
