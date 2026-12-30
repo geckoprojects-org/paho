@@ -22,7 +22,6 @@ import java.io.InputStream;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
-import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.paho.client.mqttv3.MqttException;
 import org.eclipse.paho.client.mqttv3.MqttToken;
@@ -34,8 +33,6 @@ import org.eclipse.paho.client.mqttv3.internal.wire.MqttPubRec;
 import org.eclipse.paho.client.mqttv3.internal.wire.MqttWireMessage;
 import org.eclipse.paho.client.mqttv3.logging.Logger;
 import org.eclipse.paho.client.mqttv3.logging.LoggerFactory;
-
-import static org.eclipse.paho.client.mqttv3.internal.CommsSender.MAX_STOPPED_STATE_TO_STOP_THREAD;
 
 /**
  * Receives MQTT packets from the server.
@@ -50,6 +47,8 @@ public class CommsReceiver implements Runnable {
 	private State target_state = State.STOPPED;
 	private final Object lifecycle = new Object();
 	private boolean stopRequested = false; // by requestStop(), stop() waits for the thread
+	/** Whether the thread has entered run(); a task of an executor may wait in its queue before. */
+	private boolean started = false;
 	private String threadName;
 	private Future<?> receiverFuture;
 
@@ -79,8 +78,6 @@ public class CommsReceiver implements Runnable {
 		log.fine(CLASS_NAME,methodName, "855");
 		synchronized (lifecycle) {
 			if (current_state == State.STOPPED && target_state == State.STOPPED) {
-				target_state = State.RUNNING;
-				current_state = State.RUNNING;
 				if (executorService == null) {
 					receiverFuture = null;
 					recThread = new Thread(this);
@@ -89,18 +86,9 @@ public class CommsReceiver implements Runnable {
 					recThread = null;
 					receiverFuture = executorService.submit(this);
 				}
-			}
-		}
-
-		AtomicInteger stoppedStateCounter = new AtomicInteger(0);
-		while (!isRunning()) {
-			try { Thread.sleep(100); } catch (Exception e) { }
-			if (current_state == State.STOPPED) {
-				if (stoppedStateCounter.incrementAndGet() > MAX_STOPPED_STATE_TO_STOP_THREAD) {
-					break;
-				}
-			} else {
-				stoppedStateCounter.set(0);
+				// After the submit, which may be rejected
+				current_state = State.RUNNING;
+				target_state = State.RUNNING;
 			}
 		}
 	}
@@ -126,6 +114,7 @@ public class CommsReceiver implements Runnable {
 	public void stop() {
 		final String methodName = "stop";
 		boolean isRunning;
+		boolean hasStarted;
 
 		synchronized (lifecycle) {
 			//@TRACE 850=stopping
@@ -135,10 +124,12 @@ public class CommsReceiver implements Runnable {
 				stopRequested = true;
 			}
 			isRunning = stopRequested;
+			hasStarted = started;
 			stopRequested = false;
 		}
-		// This and the clause above will prevent a thread from waiting for itself.
-		if (isRunning) {
+		// This and the clause above will prevent a thread from waiting for itself. A thread that has not
+		// started ends as soon as it does; an executor may have no thread for it until the caller is done.
+		if (isRunning && hasStarted) {
 			if (receiverFuture != null) {
 				try {
 					receiverFuture.get();
@@ -160,6 +151,9 @@ public class CommsReceiver implements Runnable {
 	 */
 	public void run() {
 		Thread.currentThread().setName(threadName);
+		synchronized (lifecycle) {
+			started = true;
+		}
 		final String methodName = "run";
 		MqttToken token = null;
 
