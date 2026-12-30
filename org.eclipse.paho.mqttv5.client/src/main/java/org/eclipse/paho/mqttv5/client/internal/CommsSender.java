@@ -44,6 +44,8 @@ public class CommsSender implements Runnable {
 	private State target_state = State.STOPPED;
 	private final Object lifecycle = new Object();
 	private Thread 	sendThread		= null;
+	/** Whether the thread has entered run(); a task of an executor may wait in its queue before. */
+	private boolean started = false;
 	private String threadName;
 	private Future<?> senderFuture;
 	
@@ -70,16 +72,16 @@ public class CommsSender implements Runnable {
 		this.threadName = threadName;
 		synchronized (lifecycle) {
 			if (current_state == State.STOPPED && target_state == State.STOPPED) {
-				target_state = State.RUNNING;
 				if (executorService == null) {
 					new Thread(this).start();
 				} else {
 					senderFuture = executorService.submit(this);
 				}
+				// Running from here on, not from run(): a stop() that comes before the thread runs
+				// must take effect. Set after the submit, which may be rejected.
+				current_state = State.RUNNING;
+				target_state = State.RUNNING;
 			}
-		}
-		while (!isRunning() && !isStopRequested()) {
-			try { Thread.sleep(100); } catch (Exception e) { }
 		}
 	}
 
@@ -94,16 +96,17 @@ public class CommsSender implements Runnable {
 		}
 			
 		synchronized (lifecycle) {
-			if (senderFuture != null) {
+			if (senderFuture != null && started) {
 				senderFuture.cancel(true);
 			}
 			//@TRACE 800=stopping sender
 			log.fine(CLASS_NAME,methodName,"800");
 			if (isRunning()) {
 				target_state = State.STOPPED;
-				clientState.notifyQueueLock();
 			}
 		}
+		// Not under lifecycle, which get() takes while it holds the queue lock
+		clientState.notifyQueueLock();
 		while (isRunning()) {
 			try { Thread.sleep(100); } catch (Exception e) { }
 			clientState.notifyQueueLock();
@@ -119,7 +122,7 @@ public class CommsSender implements Runnable {
 		MqttWireMessage message = null;
 		
 		synchronized (lifecycle) {
-			current_state = State.RUNNING;
+			started = true;
 		}
 
 		try {
@@ -129,7 +132,7 @@ public class CommsSender implements Runnable {
 			}
 			while (my_target == State.RUNNING && (out != null)) {
 				try {
-					message = clientState.get();
+					message = clientState.get(this);
 					if (message != null) {
 						//@TRACE 802=network send key={0} msg={1}
 						log.fine(CLASS_NAME,methodName,"802", new Object[] {message.getKey(),message});
@@ -207,16 +210,6 @@ public class CommsSender implements Runnable {
 			target_state = State.STOPPED;
 		}
 		clientComms.shutdownConnection(null, mex, null);
-	}
-
-	/**
-	 * A stop, or the end of the thread, can come before start() saw it run: without this start()
-	 * would wait forever, and with it the thread of the connect.
-	 */
-	private boolean isStopRequested() {
-		synchronized (lifecycle) {
-			return target_state == State.STOPPED;
-		}
 	}
 
 	public boolean isRunning() {
