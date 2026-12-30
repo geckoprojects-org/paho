@@ -80,6 +80,8 @@ public class CommsCallback implements Runnable {
 	private State current_state = State.STOPPED;
 	private State target_state = State.STOPPED;	
 	private final Object lifecycle = new Object();
+	/** Whether the thread has entered run(); a task of an executor may wait in its queue before. */
+	private boolean started = false;
 	private Thread callbackThread;
 	private String threadName;
 	private Future<?> callbackFuture;
@@ -106,7 +108,9 @@ public class CommsCallback implements Runnable {
 	}
 
 	/**
-	 * Starts up the Callback thread.
+	 * Starts up the Callback thread. When the previous one is stopped but still busy, e.g. in a
+	 * callback of the application, it goes on as the thread of the new connection, so callbacks
+	 * never run in parallel. Does not wait for the thread.
 	 * 
 	 * @param threadName
 	 *            The name of the thread
@@ -115,25 +119,30 @@ public class CommsCallback implements Runnable {
 	 */
 	public void start(String threadName, ExecutorService executorService) {
 		this.threadName = threadName;
-		synchronized (lifecycle) {
-			if (current_state == State.STOPPED) {
+		// Same lock order as in run()
+		synchronized (workAvailable) {
+			synchronized (lifecycle) {
+				if (target_state == State.RUNNING) {
+					return;
+				}
 				// Preparatory work before starting the background thread.
 				// For safety ensure any old events are cleared.
-				synchronized (workAvailable) {
-					messageQueue.clear();
-					completeQueue.clear();
+				messageQueue.clear();
+				completeQueue.clear();
+				if (current_state == State.STOPPED) {
+					if (executorService == null) {
+						callbackFuture = null;
+						new Thread(this).start();
+					} else {
+						callbackFuture = executorService.submit(this);
+					}
 				}
+				// Running from here on, not from run(): a stop() that comes before the thread runs
+				// must take effect. Set after the submit, which may be rejected.
+				current_state = State.RUNNING;
 				target_state = State.RUNNING;
-				if (executorService == null) {
-					new Thread(this).start();
-				} else {
-					callbackFuture = executorService.submit(this);
-				}
 			}
 		}
-		while (!isRunning()) {
-			try { Thread.sleep(100); } catch (Exception e) { }
-		}			
 	}
 
 	/**
@@ -142,7 +151,8 @@ public class CommsCallback implements Runnable {
 	public void stop() {
 		final String methodName = "stop";
 		synchronized (lifecycle) {
-			if (callbackFuture != null) {
+			// Not while it is queued: it would never run, and start() counts on it
+			if (callbackFuture != null && started) {
 				callbackFuture.cancel(true);
 			}
 		}
@@ -165,7 +175,6 @@ public class CommsCallback implements Runnable {
 					clientState.notifyQueueLock();
 				}
 			}
-			callbackThread = null;
 			// @TRACE 703=stopped
 			log.fine(CLASS_NAME, methodName, "703");
 		}
@@ -189,10 +198,10 @@ public class CommsCallback implements Runnable {
 		callbackThread.setName(threadName);
 		
 		synchronized (lifecycle) {
-			current_state = State.RUNNING;
+			started = true;
 		}
 
-		while (isRunning()) {
+		while (!endIfStopped()) {
 			try {
 				// If no work is currently available, then wait until there is some...
 				try {
@@ -260,10 +269,22 @@ public class CommsCallback implements Runnable {
 				}
 			}
 		}
+	}
+
+	/**
+	 * Ends the callback thread when it is to stop. In one step with the check, so that start() finds
+	 * the thread either ended, or still able to go on.
+	 */
+	private boolean endIfStopped() {
 		synchronized (lifecycle) {
+			if (target_state == State.RUNNING) {
+				return false;
+			}
 			current_state = State.STOPPED;
+			started = false;
+			callbackThread = null;
+			return true;
 		}
-		callbackThread = null;
 	}
 
 	private void handleActionComplete(MqttToken token) throws MqttException {

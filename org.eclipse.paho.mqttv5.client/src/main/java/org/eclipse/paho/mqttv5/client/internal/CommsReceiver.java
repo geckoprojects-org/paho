@@ -47,6 +47,8 @@ public class CommsReceiver implements Runnable {
 	private State current_state = State.STOPPED;
 	private State target_state = State.STOPPED;
 	private final Object lifecycle = new Object();
+	/** Whether the thread has entered run(); a task of an executor may wait in its queue before. */
+	private boolean started = false;
 	private String threadName;
 	private Future<?> receiverFuture;
 	
@@ -79,16 +81,16 @@ public class CommsReceiver implements Runnable {
 		log.fine(CLASS_NAME, methodName, "855");
 		synchronized (lifecycle) {
 			if (current_state == State.STOPPED && target_state == State.STOPPED) {
-				target_state = State.RUNNING;
 				if (executorService == null) {
 					new Thread(this).start();
 				} else {
 					receiverFuture = executorService.submit(this);
 				}
+				// Running from here on, not from run(): a stop() that comes before the thread runs
+				// must take effect. Set after the submit, which may be rejected.
+				current_state = State.RUNNING;
+				target_state = State.RUNNING;
 			}
-		}
-		while (!isRunning()) {
-			try { Thread.sleep(100); } catch (Exception e) { }
 		}
 	}
 
@@ -98,7 +100,7 @@ public class CommsReceiver implements Runnable {
 	public void stop() {
 		final String methodName = "stop";
 		synchronized (lifecycle) {
-			if (receiverFuture != null) {
+			if (receiverFuture != null && started) {
 				receiverFuture.cancel(true);
 			}
 			//@TRACE 850=stopping
@@ -124,7 +126,7 @@ public class CommsReceiver implements Runnable {
 		MqttToken token = null;
 
 		synchronized (lifecycle) {
-			current_state = State.RUNNING;
+			started = true;
 		}
 		
 		try {
