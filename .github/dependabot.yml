@@ -7,6 +7,12 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
+    # One pull request for all updates: snapshot requires an up-to-date branch and a new approval
+    # after each push, so with one per dependency every merge sends all others back to the start.
+    groups:
+      github-actions:
+        patterns:
+          - "*"
     commit-message:
       prefix: "build(deps)"
 
@@ -17,5 +23,10 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
+    # As above; the JUnit artifacts also belong together.
+    groups:
+      gradle:
+        patterns:
+          - "*"
     commit-message:
       prefix: "build(deps)"
