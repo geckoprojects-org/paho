@@ -25,7 +25,6 @@ import java.util.Vector;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
-import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.paho.client.mqttv3.IMqttActionListener;
 import org.eclipse.paho.client.mqttv3.IMqttMessageListener;
@@ -42,8 +41,6 @@ import org.eclipse.paho.client.mqttv3.internal.wire.MqttPublish;
 import org.eclipse.paho.client.mqttv3.internal.wire.MqttWireMessage;
 import org.eclipse.paho.client.mqttv3.logging.Logger;
 import org.eclipse.paho.client.mqttv3.logging.LoggerFactory;
-
-import static org.eclipse.paho.client.mqttv3.internal.CommsSender.MAX_STOPPED_STATE_TO_STOP_THREAD;
 
 /**
  * Bridge between Receiver and the external API. This class gets called by
@@ -68,6 +65,8 @@ public class CommsCallback implements Runnable {
 	private State current_state = State.STOPPED;
 	private State target_state = State.STOPPED;
 	private final Object lifecycle = new Object();
+	/** Whether the thread has entered run(); a task of an executor may wait in its queue before. */
+	private boolean started = false;
 	private Thread callbackThread;
 	private String threadName;
 	private Future<?> callbackFuture;
@@ -91,7 +90,9 @@ public class CommsCallback implements Runnable {
 	}
 
 	/**
-	 * Starts up the Callback thread.
+	 * Starts up the Callback thread. When the previous one is stopped but still busy, e.g. in a
+	 * callback of the application, it goes on as the thread of the new connection, so callbacks
+	 * never run in parallel. Does not wait for the thread.
 	 * @param threadName The name of the thread
 	 * @param executorService the {@link ExecutorService}
 	 */
@@ -99,14 +100,15 @@ public class CommsCallback implements Runnable {
 		this.threadName = threadName;
 
 		synchronized (lifecycle) {
+			if (target_state == State.RUNNING) {
+				return;
+			}
+			// Preparatory work before starting the background thread.
+			// For safety ensure any old events are cleared.
+			messageQueue.clear();
+			completeQueue.clear();
+
 			if (current_state == State.STOPPED) {
-				// Preparatory work before starting the background thread.
-				// For safety ensure any old events are cleared.
-				messageQueue.clear();
-				completeQueue.clear();
-				
-				target_state = State.RUNNING;
-				current_state = State.RUNNING;
 				if (executorService == null) {
 					callbackFuture = null;
 					callbackThread = new Thread(this);
@@ -116,19 +118,10 @@ public class CommsCallback implements Runnable {
 					callbackFuture = executorService.submit(this);
 				}
 			}
+			// After the submit, which may be rejected
+			current_state = State.RUNNING;
+			target_state = State.RUNNING;
 		}
-
-		AtomicInteger stoppedStateCounter = new AtomicInteger(0);
-		while (!isRunning()) {
-			try { Thread.sleep(100); } catch (Exception e) { }
-			if (current_state == State.STOPPED) {
-				if (stoppedStateCounter.incrementAndGet() > MAX_STOPPED_STATE_TO_STOP_THREAD) {
-					break;
-				}
-			} else {
-				stoppedStateCounter.set(0);
-			}
-		}			
 	}
 
 	/**
@@ -141,11 +134,14 @@ public class CommsCallback implements Runnable {
 		if (isRunning()) {
 			// @TRACE 700=stopping
 			log.fine(CLASS_NAME, methodName, "700");
+			boolean hasStarted;
 			synchronized (lifecycle) {
 				target_state = State.STOPPED;
+				hasStarted = started;
 			}
-			// Do not allow a thread to wait for itself.
-			if (!Thread.currentThread().equals(callbackThread)) {
+			// Do not allow a thread to wait for itself. A thread that has not started ends as soon as it
+			// does; an executor may have no thread for it until the caller is done.
+			if (hasStarted && !Thread.currentThread().equals(callbackThread)) {
 				synchronized (workAvailable) {
 					// @TRACE 701=notify workAvailable and wait for run
 					// to finish
@@ -186,8 +182,11 @@ public class CommsCallback implements Runnable {
 		final String methodName = "run";
 		callbackThread = Thread.currentThread();
 		callbackThread.setName(threadName);
+		synchronized (lifecycle) {
+			started = true;
+		}
 
-		while (isRunning()) {
+		while (!endIfStopped()) {
 			try {
 				// If no work is currently available, then wait until there is some...
 				try {
@@ -256,8 +255,20 @@ public class CommsCallback implements Runnable {
                 }
 			}
 		}
+	}
+
+	/**
+	 * Ends the callback thread when it is to stop. In one step with the check, so that start() finds
+	 * the thread either ended, or still able to go on.
+	 */
+	private boolean endIfStopped() {
 		synchronized (lifecycle) {
+			if (target_state == State.RUNNING) {
+				return false;
+			}
 			current_state = State.STOPPED;
+			started = false;
+			return true;
 		}
 	}
 
