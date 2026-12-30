@@ -95,6 +95,7 @@ public class ClientComms {
 	private ExecutorService executorService;
 	private volatile boolean connackPending; // a connect attempt is waiting for its CONNACK
 	private volatile long connackDeadlineNanos; // ... and must have it by then, see armConnackDeadline
+	private ConnectBG connectBG; // the connect attempt under way or connected, null once shut down; guarded by conLock
 
 	/**
 	 * Creates a new ClientComms object, using the specified module to handle
@@ -325,7 +326,10 @@ public class ClientComms {
                 this.clientState.setMaxQueuedMessages(conOptions.getMaxQueuedMessages());
 
 				tokenStore.open();
+				// Saved here, so that whichever shutdown ends this attempt finds and completes the token
+				tokenStore.saveToken(token, connect);
 				ConnectBG conbg = new ConnectBG(this, token, connect, executorService);
+				connectBG = conbg;
 				conbg.start();
 			}
 			else {
@@ -390,6 +394,14 @@ public class ClientComms {
 	 * @param reason the {@link MqttException} thrown requiring the connection to be shut down.
 	 */
 	public void shutdownConnection(MqttToken token, MqttException reason) {
+		shutdownConnection(token, reason, null);
+	}
+
+	/**
+	 * @param attempt the connect attempt to end, nothing happens when it has been shut down already;
+	 *            null for whatever is under way
+	 */
+	private void shutdownConnection(MqttToken token, MqttException reason, ConnectBG attempt) {
 		final String methodName = "shutdownConnection";
 		boolean wasConnected;
 		MqttToken endToken = null; 		//Token to notify after disconnect completes
@@ -397,9 +409,10 @@ public class ClientComms {
 		// This method could concurrently be invoked from many places only allow it
 		// to run once.
 		synchronized(conLock) {
-			if (stoppingComms || closePending || isClosed()) {
+			if (stoppingComms || closePending || isClosed() || (attempt != null && attempt != connectBG)) {
 				return;
 			}
+			connectBG = null;
 			stoppingComms = true;
 			clearConnackDeadline();
 
@@ -570,7 +583,15 @@ public class ClientComms {
 				if (tok.internalTok.getKey().equals(MqttDisconnect.KEY) ||
 						tok.internalTok.getKey().equals(MqttConnect.KEY)) {
 					// Its con or discon so remember and notify @ end of disc routine
-					tokToNotifyLater = tok;
+					if (tokToNotifyLater == null) {
+						tokToNotifyLater = tok;
+					} else {
+						// Both, when a connect attempt is disconnected forcibly. The connect token goes
+						// first, while a connect is refused: it must not try the next server URI.
+						boolean connect = tok.internalTok.getKey().equals(MqttConnect.KEY);
+						callback.asyncOperationComplete(connect ? tok : tokToNotifyLater);
+						tokToNotifyLater = connect ? tokToNotifyLater : tok;
+					}
 				} else {
 					// notify waiters and callbacks of outstanding tokens
 					// that a problem has occurred and disconnect is in
@@ -848,21 +869,27 @@ public class ClientComms {
 					tok.internalTok.setException(null);
 				}
 
-				// Save the connect token in tokenStore as failure can occur before send
-				tokenStore.saveToken(conToken,conPacket);
-
 				// Connect to the server at the network level e.g. TCP socket and then
 				// start the background processing threads before sending the connect
 				// packet.
 				NetworkModule networkModule = networkModules[networkModuleIndex];
 				networkModule.start();
-				receiver = new CommsReceiver(clientComms, clientState, tokenStore, networkModule.getInputStream());
-				receiver.start("MQTT Rec: "+getClient().getClientId(), executorService);
-				sender = new CommsSender(clientComms, clientState, tokenStore, networkModule.getOutputStream());
-				sender.start("MQTT Snd: "+getClient().getClientId(), executorService);
-				callback.start("MQTT Call: "+getClient().getClientId(), executorService);
-				internalSend(conPacket, conToken);
-				armConnackDeadline();
+				// In one step with the check: a shutdown either comes first and is seen here, or finds
+				// all three to stop. Otherwise threads started behind its back would stay, or the
+				// CONNECT would go to the next attempt.
+				synchronized (conLock) {
+					if (connectBG != this || conState != CONNECTING) {
+						networkModule.stop();
+						throw ExceptionHelper.createMqttException(MqttException.REASON_CODE_CLIENT_DISCONNECTING);
+					}
+					receiver = new CommsReceiver(clientComms, clientState, tokenStore, networkModule.getInputStream());
+					receiver.start("MQTT Rec: "+getClient().getClientId(), executorService);
+					sender = new CommsSender(clientComms, clientState, tokenStore, networkModule.getOutputStream());
+					sender.start("MQTT Snd: "+getClient().getClientId(), executorService);
+					callback.start("MQTT Call: "+getClient().getClientId(), executorService);
+					internalSend(conPacket, conToken);
+					armConnackDeadline();
+				}
 			} catch (MqttException ex) {
 				//@TRACE 212=connect failed: unexpected exception
 				log.fine(CLASS_NAME, methodName, "212", null, ex);
@@ -874,7 +901,7 @@ public class ClientComms {
 			}
 
 			if (mqttEx != null) {
-				shutdownConnection(conToken, mqttEx);
+				shutdownConnection(conToken, mqttEx, this);
 			}
 		}
 	}
