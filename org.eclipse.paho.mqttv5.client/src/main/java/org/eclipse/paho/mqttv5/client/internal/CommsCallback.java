@@ -131,7 +131,7 @@ public class CommsCallback implements Runnable {
 				}
 			}
 		}
-		while (!isRunning()) {
+		while (!isRunning() && !isStopRequested()) {
 			try { Thread.sleep(100); } catch (Exception e) { }
 		}			
 	}
@@ -770,6 +770,16 @@ public class CommsCallback implements Runnable {
 				}
 			}
 			return false;
+		}
+	}
+
+	/**
+	 * A stop, or the end of the thread, can come before start() saw it run: without this start()
+	 * would wait forever, and with it the thread of the connect.
+	 */
+	private boolean isStopRequested() {
+		synchronized (lifecycle) {
+			return target_state == State.STOPPED;
 		}
 	}
 
